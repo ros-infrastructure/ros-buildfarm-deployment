@@ -108,10 +108,18 @@ if test -n "$CHEF_MAGE_PROFILE" && test -n "$MAGE_KEY" ; then
 fi
 
 
-cinc-solo $WHY_RUN_FLAG -c "${wd}/.chef/solo.rb" -E "$CHEF_ENVIRONMENT" -j "${wd}/${CHEF_SOLO_FILE}"
+sha="$(git rev-parse --short HEAD)"
+run_mode="${WHY_RUN_FLAG:+why-run}"
+run_mode="${run_mode:-converge}"
+mkdir -p ../chef_logs
+run_log="../chef_logs/$(date "+%Y%m%d-%H%M%S")-${sha}-${run_mode}.log"
 
-# Write date + commit SHA to a changelog
-echo "$( date "+%Y-%m-%d %H:%M:%S"):  $(git rev-parse --short HEAD)" >> "../CHEF_COMMITLOG.txt"; 
+# Keep the full chef output so we can trace back what changed on each run.
+# umask 077 because file diffs in the output may contain secrets.
+( umask 077; cinc-solo $WHY_RUN_FLAG -c "${wd}/.chef/solo.rb" -E "$CHEF_ENVIRONMENT" -j "${wd}/${CHEF_SOLO_FILE}" 2>&1 | tee "$run_log" )
+
+# Write date + commit SHA + run mode + run log to a changelog
+echo "$( date "+%Y-%m-%d %H:%M:%S"):  ${sha}  ${run_mode}  $(basename "$run_log")" >> "../CHEF_COMMITLOG.txt"
 popd 
 
 # Remove chef repository after configuration
