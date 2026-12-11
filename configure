@@ -13,11 +13,12 @@ fi
 
 usage() {
 	cat <<EOF
-$0 [-W|--why-run] [CHEF_REPO CHEF_ENVIRONMENT CHEF_SOLO_FILE]
+$0 [-W|--why-run] [CHEF_REPO CHEF_BRANCH CHEF_ENVIRONMENT CHEF_SOLO_FILE [CHEF_MAGE_PROFILE]]
 	Configure the current host using chef-solo.
 
 	-W|--why-run Run cinc-solo in why-run mode (dry run).
 	CHEF_REPO the url of the chef configuration repository.
+	CHEF_BRANCH the branch of CHEF_REPO to deploy (default: latest).
 	CHEF_ENVIRONMENT the chef environment for this host.
 	CHEF_SOLO_FILE the node template for this host, relative to the CHEF_REPO root.
 
@@ -78,7 +79,7 @@ set -- "${POSITIONAL_ARGS[@]}"
 
 # Fresh CLI args will override configured values
 CHEF_REPO="${1:-$CHEF_REPO}"
-CHEF_BRANCH="${2:-$CHEF_BRANCH}"
+CHEF_BRANCH="${2:-${CHEF_BRANCH:-latest}}"
 CHEF_ENVIRONMENT="${3:-$CHEF_ENVIRONMENT}"
 CHEF_SOLO_FILE="${4:-$CHEF_SOLO_FILE}"
 CHEF_MAGE_PROFILE="${5:-$CHEF_MAGE_PROFILE}"
@@ -88,6 +89,22 @@ if test $# -ne 4 && test -z "$CHEF_REPO" || test -z "$CHEF_BRANCH" || test -z "$
 	usage
 	exit 1
 fi
+
+# Run logs and the commit log live outside the checkout, in one state directory.
+state_dir=/var/lib/ros-buildfarm-deployment
+install -d -m 0755 "$state_dir"
+
+# Keep the full output of every configure run (git, mage, chef) so we can trace back what changed.
+# Root only (0700 dir, umask 077 file) because file diffs in the output may contain secrets.
+# The log is renamed once the commit SHA is known; a run that fails earlier keeps "nosha".
+log_dir="${state_dir}/chef_logs"
+install -d -m 0700 "$log_dir"
+run_start="$(date "+%Y%m%d-%H%M%S")"
+run_mode="${WHY_RUN_FLAG:+why-run}"
+run_mode="${run_mode:-converge}"
+run_log="${log_dir}/${run_start}-nosha-${run_mode}.log"
+( umask 077; : > "$run_log" )
+exec > >(tee -a "$run_log") 2>&1
 
 save_configuration
 
@@ -108,10 +125,22 @@ if test -n "$CHEF_MAGE_PROFILE" && test -n "$MAGE_KEY" ; then
 fi
 
 
+sha="$(git rev-parse --short HEAD)"
+# Same directory, so tee keeps writing to the renamed file.
+mv "$run_log" "${log_dir}/${run_start}-${sha}-${run_mode}.log"
+run_log="${log_dir}/${run_start}-${sha}-${run_mode}.log"
+
 cinc-solo $WHY_RUN_FLAG -c "${wd}/.chef/solo.rb" -E "$CHEF_ENVIRONMENT" -j "${wd}/${CHEF_SOLO_FILE}"
 
-# Write date + commit SHA to a changelog
-echo "$( date "+%Y-%m-%d %H:%M:%S"):  $(git rev-parse --short HEAD)" >> "../CHEF_COMMITLOG.txt"; 
+# Write date + commit SHA + run mode + run log to a changelog.
+# World-readable so non-root users (jenkins) can read it; it holds no secrets.
+commitlog="${state_dir}/CHEF_COMMITLOG.txt"
+# Keep the history written by earlier versions next to the checkout.
+if [ -f ../CHEF_COMMITLOG.txt ] && [ ! -e "$commitlog" ]; then
+	mv ../CHEF_COMMITLOG.txt "$commitlog"
+fi
+echo "$( date "+%Y-%m-%d %H:%M:%S"):  ${sha}  ${run_mode}  $(basename "$run_log")" >> "$commitlog"
+chmod 0644 "$commitlog"
 popd 
 
 # Remove chef repository after configuration
